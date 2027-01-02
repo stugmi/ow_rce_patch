@@ -1,5 +1,6 @@
 # Breaking a Signed Anti-Cheat Before the Signature Check Runs
 
+**CVE:** [CVE-2027-26796](https://www.cve.org/CVERecord?id=CVE-2027-26796)  
 **Vulnerability:** Pre-RSA Heap Buffer Overflow in Overwatch's Warden Loader (`JAM 20820`) and Unauthenticated Lobby Transport
 
 Ironically, this security hole lives inside Warden itself, Blizzard's in-house usermode anti-cheat. Blizzard did implement RSA-2048 signature validation for streamed Warden modules (`WMP\0` containers over lobby message `20820`), but the vulnerabilities happen in the module reassembler and decompressor before the signature check even runs.

@@ -3,6 +3,7 @@
 
 Runtime in-memory mitigation for **Overwatch 1 (`1.74.0.0.104319`)** clients connecting to community/private servers, available as both a C++ binary (`src/main.cpp`) and a standalone Python script (`ow_rce_patch.py`).
 
+- **CVE:** [CVE-2027-26796](https://www.cve.org/CVERecord?id=CVE-2027-26796)
 - Applies in memory only; `Overwatch.exe` on disk is never modified.
 - Full technical write-up of the underlying Warden (`JAM 20820`) pre-RSA heap overflow, unauthenticated PANAMA lobby transport, and companion `JAM 38300` bugs: [writeup.md](writeup.md).
 
