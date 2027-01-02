@@ -1,7 +1,16 @@
-// Standalone runtime security mitigation patcher for Overwatch 1 (1.74.0.0.104319).
+// Runtime in-memory mitigation for Overwatch 1 (1.74.0.0.104319) clients
+// connecting to community/private servers.
 //
-// Applies an in-memory mitigation to a running Overwatch.exe process after verifying
-// exact unpacked byte signatures. Does not modify Overwatch.exe on disk.
+// Patches inbound JAM lobby message handlers in process memory only:
+//   - JAM 20820 (pool 0x1A9879A4): LobbyPlayer_On20820_WardenBlob (RVA 0x778D40)
+//       Drops streamed Warden WMP\0 containers before Warden_QueueInboundBlob /
+//       fnAcReceiveWmpContainer (pre-RSA heap buffer overflow and pre-RSA inflate).
+//   - JAM 38300 (pool 0x0DFEEFEF, skip with --no-jam38300): LobbyData_On38300
+//       dispatch tail-jump (RVA 0x7AA445 -> 0x7D6F30). Drops inbound JAM 38300
+//       payloads before Command 3 window-rule unpacking (OOB read / uninit copy
+//       / stack-buffer crash / wildcard window-title collection).
+//
+// Does not modify Overwatch.exe on disk. See writeup.md for full technical details.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -19,45 +28,74 @@ constexpr uintptr_t kExpectedImageSize = 0x3799000;
 
 struct PatchSpec {
     const char* name;
-    uintptr_t sig_rva;
-    size_t patch_offset;
+    const char* description;
+    uintptr_t sig_rva;      // RVA where the stock byte signature begins
+    size_t patch_offset;    // Offset within the signature where patched bytes are written
     const uint8_t* stock;
     size_t sig_len;
     const uint8_t* patched;
     size_t patch_len;
 };
 
-constexpr uint8_t kStockPrimary[24] = {
+// LobbyPlayer_On20820_WardenBlob (RVA 0x778D40, pool 0x1A9879A4)
+// Stock prologue:
+//   48 83 EC 28        sub rsp, 28h
+//   33 C0              xor eax, eax
+//   49 8D 48 78        lea rcx, [r8+78h]   ; JamBlob*
+//   4C 8D 44 24 40     lea r8, [rsp+40h]
+//   48 89 44 24 48     mov [rsp+48h], rax
+//   45 33 C9           xor r9d, r9d
+//   89 ...             mov ...
+// Patched prologue:
+//   31 C0              xor eax, eax        ; return 0 (handled / drop silently)
+//   C3                 ret
+constexpr uint8_t kStockJam20820[24] = {
     0x48, 0x83, 0xEC, 0x28, 0x33, 0xC0, 0x49, 0x8D,
     0x48, 0x78, 0x4C, 0x8D, 0x44, 0x24, 0x40, 0x48,
     0x89, 0x44, 0x24, 0x48, 0x45, 0x33, 0xC9, 0x89,
 };
-constexpr uint8_t kPatchPrimary[3] = {
+constexpr uint8_t kPatchJam20820[3] = {
     0x31, 0xC0, 0xC3,
 };
 
-constexpr uint8_t kStockSecondary[29] = {
+// Pool 0x0DFEEFEF dispatcher tail-jump to LobbyData_On38300 (RVA 0x7AA445 -> 0x7D6F30)
+// Stock bytes at RVA 0x7AA42D..0x7AA449:
+//   4C 8B C7           mov r8, rdi
+//   48 8B D3           mov rdx, rbx
+//   48 8B CE           mov rcx, rsi
+//   48 8B 5C 24 30     mov rbx, [rsp+30h]
+//   48 8B 74 24 38     mov rsi, [rsp+38h]
+//   48 83 C4 20        add rsp, 20h
+//   5F                 pop rdi
+//   E9 E6 CA 02 00     jmp 0x7D6F30        ; LobbyData_On38300 (offset +0x18)
+// Patched tail at RVA 0x7AA445:
+//   31 C0              xor eax, eax        ; return 0 (handled / drop silently)
+//   C3                 ret
+//   90 90              nop; nop
+constexpr uint8_t kStockJam38300[29] = {
     0x4C, 0x8B, 0xC7, 0x48, 0x8B, 0xD3, 0x48, 0x8B,
     0xCE, 0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x8B,
     0x74, 0x24, 0x38, 0x48, 0x83, 0xC4, 0x20, 0x5F,
     0xE9, 0xE6, 0xCA, 0x02, 0x00,
 };
-constexpr uint8_t kPatchSecondary[5] = {
+constexpr uint8_t kPatchJam38300[5] = {
     0x31, 0xC0, 0xC3, 0x90, 0x90,
 };
 
-constexpr PatchSpec kSpecPrimary = {
-    "Primary mitigation",
+constexpr PatchSpec kSpecJam20820 = {
+    "JAM 20820 (Warden loader)",
+    "LobbyPlayer_On20820_WardenBlob",
     0x778D40, 0,
-    kStockPrimary, sizeof(kStockPrimary),
-    kPatchPrimary, sizeof(kPatchPrimary),
+    kStockJam20820, sizeof(kStockJam20820),
+    kPatchJam20820, sizeof(kPatchJam20820),
 };
 
-constexpr PatchSpec kSpecSecondary = {
-    "Secondary mitigation",
+constexpr PatchSpec kSpecJam38300 = {
+    "JAM 38300 (LobbyData Command 3)",
+    "LobbyData_On38300 dispatch",
     0x7AA42D, 0x18,
-    kStockSecondary, sizeof(kStockSecondary),
-    kPatchSecondary, sizeof(kPatchSecondary),
+    kStockJam38300, sizeof(kStockJam38300),
+    kPatchJam38300, sizeof(kPatchJam38300),
 };
 
 enum class Mode { Apply, Check, Revert };
@@ -66,7 +104,7 @@ struct Options {
     Mode mode = Mode::Apply;
     DWORD pid = 0;
     bool wait_for_process = false;
-    bool include_secondary = false;
+    bool include_jam38300 = true;
     const wchar_t* process_name = L"Overwatch.exe";
 };
 
@@ -89,15 +127,17 @@ void print_usage(const char* argv0) {
     std::printf(
         "Usage: %s [options]\n"
         "\n"
-        "Standalone runtime security mitigation for Overwatch 1 (1.74.0.0.104319).\n"
+        "Runtime in-memory mitigation for Overwatch 1 (1.74.0.0.104319).\n"
+        "Drops inbound JAM 20820 (Warden blobs) and JAM 38300 (LobbyData)\n"
+        "without modifying Overwatch.exe on disk.\n"
         "\n"
         "Options:\n"
-        "  --check        Check status only (read-only, no memory changes)\n"
-        "  --revert       Restore original bytes in memory\n"
-        "  --wait         Wait for Overwatch.exe to start and initialize\n"
-        "  --pid <PID>    Target a specific process ID\n"
-        "  --extra        Also apply secondary optional mitigation\n"
-        "  -h, --help     Show this help message\n",
+        "  --check         Inspect patch status only (read-only)\n"
+        "  --revert        Restore original bytes in memory\n"
+        "  --wait          Wait for Overwatch.exe to launch and unpack\n"
+        "  --pid <PID>     Target a specific process ID\n"
+        "  --no-jam38300   Skip JAM 38300 (patch JAM 20820 only)\n"
+        "  -h, --help      Show this help message\n",
         argv0);
 }
 
@@ -107,6 +147,7 @@ std::vector<DWORD> find_processes_by_name(const wchar_t* exe_name) {
     if (!snap.valid()) {
         return pids;
     }
+
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     if (Process32FirstW(snap.h, &entry)) {
@@ -124,11 +165,13 @@ bool get_main_module(DWORD pid, const wchar_t* expected_name, uintptr_t& base_ou
     if (!snap.valid()) {
         return false;
     }
+
     MODULEENTRY32W mod{};
     mod.dwSize = sizeof(mod);
     if (!Module32FirstW(snap.h, &mod)) {
         return false;
     }
+
     do {
         if (!expected_name || _wcsicmp(mod.szModule, expected_name) == 0) {
             base_out = reinterpret_cast<uintptr_t>(mod.modBaseAddr);
@@ -164,7 +207,8 @@ PatchState inspect_patch(HANDLE proc, uintptr_t base, const PatchSpec& spec) {
 bool write_remote_bytes(HANDLE proc, uintptr_t addr, const uint8_t* bytes, size_t len) {
     DWORD old_protect = 0;
     if (!VirtualProtectEx(proc, reinterpret_cast<LPVOID>(addr), len, PAGE_EXECUTE_READWRITE, &old_protect)) {
-        std::fprintf(stderr, "[ERR] VirtualProtectEx failed (Win32 %lu)\n", GetLastError());
+        std::fprintf(stderr, "[ERR] VirtualProtectEx failed at 0x%llX (Win32 %lu)\n",
+                     static_cast<unsigned long long>(addr), GetLastError());
         return false;
     }
 
@@ -178,7 +222,8 @@ bool write_remote_bytes(HANDLE proc, uintptr_t addr, const uint8_t* bytes, size_
     VirtualProtectEx(proc, reinterpret_cast<LPVOID>(addr), len, old_protect, &ignored);
 
     if (!ok || nwritten != len) {
-        std::fprintf(stderr, "[ERR] WriteProcessMemory failed (Win32 %lu)\n", write_err);
+        std::fprintf(stderr, "[ERR] WriteProcessMemory failed at 0x%llX (Win32 %lu)\n",
+                     static_cast<unsigned long long>(addr), write_err);
         return false;
     }
     return true;
@@ -186,32 +231,34 @@ bool write_remote_bytes(HANDLE proc, uintptr_t addr, const uint8_t* bytes, size_
 
 bool process_patch(HANDLE proc, uintptr_t base, const PatchSpec& spec, Mode mode) {
     const PatchState state = inspect_patch(proc, base, spec);
-    const uintptr_t patch_addr = base + spec.sig_rva + spec.patch_offset;
+    const uintptr_t patch_rva = spec.sig_rva + spec.patch_offset;
+    const uintptr_t patch_addr = base + patch_rva;
 
     if (state == PatchState::ReadError) {
-        std::fprintf(stderr, "[ERR] %s: could not read process memory (Win32 %lu)\n",
-                     spec.name, GetLastError());
+        std::fprintf(stderr, "[ERR] %s (RVA 0x%llX): could not read process memory (Win32 %lu)\n",
+                     spec.name, static_cast<unsigned long long>(patch_rva), GetLastError());
         return false;
     }
 
     if (state == PatchState::Mismatch) {
         std::fprintf(stderr,
-                     "[ERR] %s: signature mismatch.\n"
-                     "      Client may still be initializing, already modified, or not build 1.74.0.0.104319.\n",
-                     spec.name);
+                     "[ERR] %s (RVA 0x%llX): unexpected bytes at %s.\n"
+                     "      Client may still be unpacking, already modified, or not build 1.74.0.0.104319.\n",
+                     spec.name, static_cast<unsigned long long>(patch_rva), spec.description);
         return false;
     }
 
     if (mode == Mode::Check) {
-        std::printf("[%s] %s\n",
+        std::printf("[%s] %s (RVA 0x%llX)\n",
                     state == PatchState::Patched ? "PATCHED" : "UNPATCHED",
-                    spec.name);
+                    spec.name, static_cast<unsigned long long>(patch_rva));
         return true;
     }
 
     if (mode == Mode::Apply) {
         if (state == PatchState::Patched) {
-            std::printf("[OK] %s: already applied\n", spec.name);
+            std::printf("[OK] %s (RVA 0x%llX): already applied\n",
+                        spec.name, static_cast<unsigned long long>(patch_rva));
             return true;
         }
         if (!write_remote_bytes(proc, patch_addr, spec.patched, spec.patch_len)) {
@@ -221,13 +268,15 @@ bool process_patch(HANDLE proc, uintptr_t base, const PatchSpec& spec, Mode mode
             std::fprintf(stderr, "[ERR] %s: post-write verification failed\n", spec.name);
             return false;
         }
-        std::printf("[OK] %s: applied\n", spec.name);
+        std::printf("[OK] %s (RVA 0x%llX): applied\n",
+                    spec.name, static_cast<unsigned long long>(patch_rva));
         return true;
     }
 
     // Mode::Revert
     if (state == PatchState::Stock) {
-        std::printf("[OK] %s: already unpatched\n", spec.name);
+        std::printf("[OK] %s (RVA 0x%llX): already unpatched\n",
+                    spec.name, static_cast<unsigned long long>(patch_rva));
         return true;
     }
     if (!write_remote_bytes(proc, patch_addr, spec.stock + spec.patch_offset, spec.patch_len)) {
@@ -237,7 +286,8 @@ bool process_patch(HANDLE proc, uintptr_t base, const PatchSpec& spec, Mode mode
         std::fprintf(stderr, "[ERR] %s: post-revert verification failed\n", spec.name);
         return false;
     }
-    std::printf("[OK] %s: reverted\n", spec.name);
+    std::printf("[OK] %s (RVA 0x%llX): reverted\n",
+                spec.name, static_cast<unsigned long long>(patch_rva));
     return true;
 }
 
@@ -253,8 +303,8 @@ bool parse_args(int argc, char** argv, Options& opts) {
             opts.mode = Mode::Revert;
         } else if (std::strcmp(arg, "--wait") == 0) {
             opts.wait_for_process = true;
-        } else if (std::strcmp(arg, "--extra") == 0) {
-            opts.include_secondary = true;
+        } else if (std::strcmp(arg, "--no-jam38300") == 0) {
+            opts.include_jam38300 = false;
         } else if (std::strcmp(arg, "--pid") == 0) {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "[ERR] --pid requires a numeric process ID\n");
@@ -285,9 +335,9 @@ int main(int argc, char** argv) {
     }
 
     std::vector<const PatchSpec*> specs;
-    specs.push_back(&kSpecPrimary);
-    if (opts.include_secondary) {
-        specs.push_back(&kSpecSecondary);
+    specs.push_back(&kSpecJam20820);
+    if (opts.include_jam38300) {
+        specs.push_back(&kSpecJam38300);
     }
 
     const DWORD access = (opts.mode == Mode::Check)
@@ -341,16 +391,26 @@ int main(int argc, char** argv) {
         }
 
         if (opts.wait_for_process) {
-            const PatchState st = inspect_patch(proc.h, base, kSpecPrimary);
-            if (st != PatchState::Stock && st != PatchState::Patched) {
+            bool ready = true;
+            for (const PatchSpec* spec : specs) {
+                const PatchState st = inspect_patch(proc.h, base, *spec);
+                if (st != PatchState::Stock && st != PatchState::Patched) {
+                    ready = false;
+                    break;
+                }
+            }
+            if (!ready) {
                 Sleep(250);
                 continue;
             }
         }
 
-        std::printf("[..] Attached to Overwatch.exe (PID %lu)\n", target_pid);
+        std::printf("[..] Attached to Overwatch.exe (PID %lu, base 0x%llX)\n",
+                    target_pid, static_cast<unsigned long long>(base));
         if (image_size != kExpectedImageSize) {
-            std::fprintf(stderr, "[WARN] Unexpected image size; verifying exact signature before writing.\n");
+            std::fprintf(stderr,
+                         "[WARN] Unexpected image size 0x%zX (expected 0x%llX); checking signatures before writing.\n",
+                         image_size, static_cast<unsigned long long>(kExpectedImageSize));
         }
 
         bool all_ok = true;
